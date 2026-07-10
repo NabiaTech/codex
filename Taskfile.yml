@@ -1,0 +1,587 @@
+version: "3"
+
+vars:
+  CODEX_RS_DIR: "{{.USER_WORKING_DIR}}/codex-rs"
+  NABI_BIN_DIR:
+    sh: 'printf "%s" "${XDG_DATA_HOME:-$HOME/.local/share}/nabi/bin"'
+  LOCAL_BIN_DIR:
+    sh: 'printf "%s" "${HOME}/.local/bin"'
+  DEPLOY_NAME: '{{default "codex-custom" .DEPLOY_NAME}}'
+  CODEX_RELEASE_HOST: "https://github.com/openai/codex/releases/download"
+  CODEX_RELEASE_TAG_PREFIX: "rust-v"
+  CODEX_HOST_TARGET:
+    sh: |
+      case "$(uname -s):$(uname -m)" in
+        Linux:x86_64)  printf '%s' x86_64-unknown-linux-musl ;;
+        Linux:aarch64) printf '%s' aarch64-unknown-linux-musl ;;
+        Darwin:arm64)  printf '%s' aarch64-apple-darwin ;;
+        Darwin:x86_64) printf '%s' x86_64-apple-darwin ;;
+        *) echo "unsupported platform: $(uname -s) $(uname -m)" >&2; exit 1 ;;
+      esac
+  CODEX_GITHUB_REPO: "openai/codex"
+  MANAGE_CX:
+    sh: |
+      case "$(uname -s)" in
+        Darwin) printf '0' ;; # macOS cx is the Codex Suite wrapper, not an active binary lane.
+        *)      printf '1' ;;
+      esac
+
+tasks:
+  default:
+    desc: "List available tasks"
+    cmds:
+      - task --list
+
+  build:
+    desc: "Build Codex in debug mode"
+    dir: "{{.CODEX_RS_DIR}}"
+    cmds:
+      - cargo build
+
+  build-release:
+    desc: "Build the Codex CLI and code-mode host release bundle (optimized for WSL headroom)"
+    dir: "{{.CODEX_RS_DIR}}"
+    env:
+      CARGO_BUILD_JOBS: '{{default "10" .CARGO_BUILD_JOBS}}'
+      RUSTFLAGS: '{{default "-C target-cpu=native" .RUSTFLAGS}}'
+    cmds:
+      - cargo build --release -p codex-cli -p codex-code-mode-host
+
+  deploy:
+    desc: "Build and atomically deploy a custom CLI + code-mode-host bundle"
+    deps:
+      - build-release
+    cmds:
+      - |
+        set -euo pipefail
+        bin="{{.NABI_BIN_DIR}}"
+        localbin="{{.LOCAL_BIN_DIR}}"
+        manage_cx="{{.MANAGE_CX}}"
+        name="{{.DEPLOY_NAME}}"
+        cli_source="{{.CODEX_RS_DIR}}/target/release/codex"
+        host_source="{{.CODEX_RS_DIR}}/target/release/codex-code-mode-host"
+        cli_target="$bin/$name"
+        host_target="$bin/${name}-code-mode-host"
+
+        mkdir -p "$bin" "$localbin"
+        test -x "$cli_source"
+        test -x "$host_source"
+        install -m 0755 "$cli_source" "$cli_target"
+        install -m 0755 "$host_source" "$host_target"
+
+        record_previous() {
+          local lane="$1"
+          local previous="$2"
+          local target="$3"
+          local prior
+          if [ -L "$lane" ]; then
+            prior="$(realpath "$lane")"
+            if [ -n "$prior" ] && [ "$prior" != "$target" ]; then
+              ln -sfn "$prior" "$previous"
+            fi
+          fi
+        }
+        atomic_link() {
+          local target="$1"
+          local lane="$2"
+          local next="${lane}.next.$$"
+          ln -s "$target" "$next"
+          mv -f "$next" "$lane"
+        }
+
+        record_previous "$bin/codex" "$bin/codex-previous" "$cli_target"
+        record_previous "$bin/codex-code-mode-host" "$bin/codex-code-mode-host-previous" "$host_target"
+        atomic_link "$cli_target" "$bin/codex"
+        if [ "$manage_cx" = "1" ]; then atomic_link "$cli_target" "$bin/cx"; fi
+        atomic_link "$host_target" "$bin/codex-code-mode-host"
+        ln -sfn "$bin/codex" "$localbin/codex"
+        if [ "$manage_cx" = "1" ]; then ln -sfn "$bin/cx" "$localbin/cx"; fi
+        ln -sfn "$bin/codex-code-mode-host" "$localbin/codex-code-mode-host"
+        echo "deploy: codex -> $cli_target (manage_cx=$manage_cx)"
+        echo "deploy: codex-code-mode-host -> $host_target"
+        task -t "{{.USER_WORKING_DIR}}/Taskfile.yml" verify
+
+  install:
+    desc: "Alias for deploy"
+    deps:
+      - deploy
+
+  deploy-stock:
+    desc: "Activate the already-staged stock CLI + host bundle while preserving rollback"
+    cmds:
+      - |
+        set -euo pipefail
+        bin="{{.NABI_BIN_DIR}}"
+        localbin="{{.LOCAL_BIN_DIR}}"
+        manage_cx="{{.MANAGE_CX}}"
+        cli_target="$(realpath "$bin/codex-stock")"
+        host_target="$(realpath "$bin/codex-code-mode-host-stock" 2>/dev/null || true)"
+        test -x "$cli_target"
+        test -x "$bin/codex-code-mode-host"
+        atomic_link() {
+          local target="$1"
+          local lane="$2"
+          local next="${lane}.next.$$"
+          ln -s "$target" "$next"
+          mv -f "$next" "$lane"
+        }
+        prior="$(realpath "$bin/codex" 2>/dev/null || true)"
+        if [ -n "$prior" ] && [ "$prior" != "$cli_target" ]; then
+          ln -sfn "$prior" "$bin/codex-previous"
+        fi
+        if [ -n "$host_target" ] && [ "$host_target" != "$(realpath "$bin/codex-code-mode-host")" ]; then
+          ln -sfn "$(realpath "$bin/codex-code-mode-host")" "$bin/codex-code-mode-host-previous"
+          atomic_link "$host_target" "$bin/codex-code-mode-host"
+        fi
+        atomic_link "$cli_target" "$bin/codex"
+        if [ "$manage_cx" = "1" ]; then atomic_link "$cli_target" "$bin/cx"; fi
+        ln -sfn "$bin/codex" "$localbin/codex"
+        if [ "$manage_cx" = "1" ]; then ln -sfn "$bin/cx" "$localbin/cx"; fi
+        ln -sfn "$bin/codex-code-mode-host" "$localbin/codex-code-mode-host"
+        task -t "{{.USER_WORKING_DIR}}/Taskfile.yml" verify
+
+  stock-pull-archive:
+    desc: "Download the official versioned CLI bundle and its companion host when published"
+    vars:
+      VERSION: '{{default "" .VERSION}}'
+    cmds:
+      - |
+        set -euo pipefail
+        ver="{{.VERSION}}"
+        bin="{{.NABI_BIN_DIR}}"
+        target="$bin/codex-v${ver}"
+        host_target="$bin/codex-code-mode-host-v${ver}"
+        if [ -z "$ver" ]; then
+          echo "stock-pull-archive: VERSION is required" >&2
+          exit 2
+        fi
+        if [ -x "$target" ]; then
+          installed="$("$target" --version 2>/dev/null | awk '{print $2}')"
+          [ "$installed" = "${ver#v}" ] || {
+            echo "stock-pull-archive: $target reports unexpected version $installed" >&2
+            exit 1
+          }
+        fi
+        tag="{{.CODEX_RELEASE_TAG_PREFIX}}${ver}"
+        url="{{.CODEX_RELEASE_HOST}}/${tag}/codex-{{.CODEX_HOST_TARGET}}.tar.gz"
+        host_url="{{.CODEX_RELEASE_HOST}}/${tag}/codex-code-mode-host-{{.CODEX_HOST_TARGET}}.tar.gz"
+        mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}/nabi/tmp"
+        tmp="$(mktemp -d "${XDG_CACHE_HOME:-$HOME/.cache}/nabi/tmp/codex-release.XXXXXX")"
+        trap 'rm -rf "$tmp"' EXIT
+        if [ ! -x "$target" ]; then
+          echo "stock-pull-archive: downloading $url"
+          curl -fsSL --retry 3 --max-time 240 -o "$tmp/codex.tar.gz" "$url"
+          tar -xzf "$tmp/codex.tar.gz" -C "$tmp"
+          install -m 0755 "$tmp/codex-{{.CODEX_HOST_TARGET}}" "$target"
+          echo "stock-pull-archive: installed $target"
+        else
+          echo "stock-pull-archive: verified existing $target"
+        fi
+        "$target" --version
+
+        # The host became a published companion in v0.143 and hosted Code Mode
+        # became the default in v0.144. A 404 is valid for older releases.
+        if [ -x "$host_target" ]; then
+          echo "stock-pull-archive: verified existing companion $host_target"
+        elif curl -fsSL --retry 3 --max-time 120 -o "$tmp/host.tar.gz" "$host_url" 2>/dev/null; then
+          tar -xzf "$tmp/host.tar.gz" -C "$tmp"
+          install -m 0755 "$tmp/codex-code-mode-host-{{.CODEX_HOST_TARGET}}" "$host_target"
+          echo "stock-pull-archive: installed companion host $host_target"
+        else
+          echo "stock-pull-archive: release $tag has no companion host asset"
+        fi
+
+  stock-promote:
+    desc: "Stage VERSION as stock; PROMOTE=1 atomically activates the complete available runtime bundle"
+    vars:
+      VERSION: '{{default "" .VERSION}}'
+      PROMOTE: '{{default "0" .PROMOTE}}'
+    deps:
+      - task: stock-pull-archive
+        vars:
+          VERSION: "{{.VERSION}}"
+    cmds:
+      - |
+        set -euo pipefail
+        ver="{{.VERSION}}"
+        bin="{{.NABI_BIN_DIR}}"
+        localbin="{{.LOCAL_BIN_DIR}}"
+        manage_cx="{{.MANAGE_CX}}"
+        target="$bin/codex-v${ver}"
+        if [ ! -x "$target" ]; then
+          echo "stock-promote: $target missing; run task stock-pull-archive VERSION=$ver first" >&2
+          exit 1
+        fi
+        host_target="$bin/codex-code-mode-host-v${ver}"
+        atomic_link() {
+          local target="$1"
+          local lane="$2"
+          local next="${lane}.next.$$"
+          ln -s "$target" "$next"
+          mv -f "$next" "$lane"
+        }
+        record_previous() {
+          local lane="$1"
+          local previous="$2"
+          local new_target="$3"
+          local prior
+          if [ -L "$lane" ]; then
+            prior="$(realpath "$lane")"
+            if [ -n "$prior" ] && [ "$prior" != "$new_target" ]; then
+              ln -sfn "$prior" "$previous"
+              echo "stock-promote: recorded $previous -> $prior"
+            fi
+          fi
+        }
+
+        atomic_link "$target" "$bin/codex-stock-v${ver}"
+        atomic_link "$target" "$bin/codex-stock"
+        if [ -x "$host_target" ]; then
+          atomic_link "$host_target" "$bin/codex-code-mode-host-stock-v${ver}"
+          atomic_link "$host_target" "$bin/codex-code-mode-host-stock"
+        fi
+        echo "stock-promote: staged codex-stock -> $target"
+
+        if [ "{{.PROMOTE}}" != "1" ]; then
+          echo "stock-promote: active runtime unchanged (set PROMOTE=1 to activate)"
+          exit 0
+        fi
+
+        if [ ! -x "$host_target" ] && [ ! -x "$bin/codex-code-mode-host" ]; then
+          echo "stock-promote: no compatible host is installed; refusing a runtime that would strand the harness" >&2
+          exit 1
+        fi
+
+        record_previous "$bin/codex" "$bin/codex-previous" "$target"
+        if [ -x "$host_target" ]; then
+          record_previous "$bin/codex-code-mode-host" "$bin/codex-code-mode-host-previous" "$host_target"
+        fi
+
+        atomic_link "$target" "$bin/codex"
+        if [ "$manage_cx" = "1" ]; then atomic_link "$target" "$bin/cx"; fi
+        if [ -x "$host_target" ]; then
+          atomic_link "$host_target" "$bin/codex-code-mode-host"
+        fi
+        ln -sfn "$bin/codex" "$localbin/codex"
+        if [ "$manage_cx" = "1" ]; then ln -sfn "$bin/cx" "$localbin/cx"; fi
+        ln -sfn "$bin/codex-code-mode-host" "$localbin/codex-code-mode-host"
+        echo "stock-promote: activated CLI $target"
+        echo "stock-promote: active host $(realpath "$bin/codex-code-mode-host")"
+        task -t "{{.USER_WORKING_DIR}}/Taskfile.yml" verify
+
+  stock-pull:
+    desc: "Install VERSION as stock; PROMOTE=1 activates codex and the node-policy-managed aliases"
+    vars:
+      VERSION: '{{default "" .VERSION}}'
+      PROMOTE: '{{default "0" .PROMOTE}}'
+    deps:
+      - task: stock-promote
+        vars:
+          VERSION: "{{.VERSION}}"
+          PROMOTE: "{{.PROMOTE}}"
+
+  prehooks-pull:
+    desc: "Pull the last pre-hooks release (default rust-v0.99.0) and install it as codex-stable; codex-stable is the safe pre-hooks baseline lane"
+    vars:
+      VERSION: '{{default "0.99.0" .VERSION}}'
+    deps:
+      - task: stock-pull-archive
+        vars:
+          VERSION: "{{.VERSION}}"
+    cmds:
+      - |
+        set -euo pipefail
+        ver="{{.VERSION}}"
+        bin="{{.NABI_BIN_DIR}}"
+        target="$bin/codex-v${ver}"
+        if [ ! -x "$target" ]; then
+          echo "prehooks-pull: $target missing after stock-pull-archive" >&2
+          exit 1
+        fi
+        ln -sfn "$target" "$bin/codex-prehooks-v${ver}"
+        ln -sfn "$target" "$bin/codex-stable"
+        echo "prehooks-pull: codex-stable -> $target"
+        echo "prehooks-pull: codex-prehooks-v${ver} -> $target"
+
+  stock-rollback:
+    desc: "Restore the previous CLI and companion host bundle when a prior host was recorded"
+    cmds:
+      - |
+        set -euo pipefail
+        bin="{{.NABI_BIN_DIR}}"
+        localbin="{{.LOCAL_BIN_DIR}}"
+        manage_cx="{{.MANAGE_CX}}"
+        prev="$bin/codex-previous"
+        if [ ! -e "$prev" ]; then
+          echo "stock-rollback: no previous lane recorded at $prev" >&2
+          exit 1
+        fi
+        cli_target="$(realpath "$prev")"
+        atomic_link() {
+          local target="$1"
+          local lane="$2"
+          local next="${lane}.next.$$"
+          ln -s "$target" "$next"
+          mv -f "$next" "$lane"
+        }
+        atomic_link "$cli_target" "$bin/codex"
+        if [ "$manage_cx" = "1" ]; then atomic_link "$cli_target" "$bin/cx"; fi
+        ln -sfn "$bin/codex" "$localbin/codex"
+        if [ "$manage_cx" = "1" ]; then ln -sfn "$bin/cx" "$localbin/cx"; fi
+        echo "stock-rollback: codex -> $(realpath "$bin/codex")"
+        host_prev="$bin/codex-code-mode-host-previous"
+        host_lane="$bin/codex-code-mode-host"
+        if [ -e "$host_prev" ] && [ "$(realpath "$host_prev")" != "$(realpath "$host_lane")" ]; then
+          atomic_link "$(realpath "$host_prev")" "$host_lane"
+          echo "stock-rollback: restored host -> $(realpath "$host_lane")"
+        else
+          echo "stock-rollback: no distinct prior host; retaining $(realpath "$host_lane") for harness continuity"
+        fi
+        ln -sfn "$bin/codex-code-mode-host" "$localbin/codex-code-mode-host"
+        task -t "{{.USER_WORKING_DIR}}/Taskfile.yml" verify
+
+  lane-set:
+    desc: "Flip one governed CLI lane; LANE=codex also moves cx only where node policy manages cx"
+    vars:
+      LANE:   '{{default "" .LANE}}'
+      TARGET: '{{default "" .TARGET}}'
+    cmds:
+      - |
+        set -euo pipefail
+        bin="{{.NABI_BIN_DIR}}"
+        localbin="{{.LOCAL_BIN_DIR}}"
+        manage_cx="{{.MANAGE_CX}}"
+        lane="{{.LANE}}"
+        target="{{.TARGET}}"
+        if [ -z "$lane" ] || [ -z "$target" ]; then
+          echo "lane-set: LANE and TARGET are required" >&2
+          exit 2
+        fi
+        case "$lane" in
+          codex|codex-stock|codex-stable|codex-previous) ;;
+          *)
+            echo "lane-set: unsupported lane '$lane'; helper and host lanes cannot be changed here" >&2
+            exit 2
+            ;;
+        esac
+        case "$target" in
+          /*) ;;
+          *)  target="$bin/$target" ;;
+        esac
+        if [ ! -e "$target" ]; then
+          echo "lane-set: target $target does not exist" >&2
+          exit 1
+        fi
+        if [ "$lane" = "codex" ] && [ -L "$bin/codex" ]; then
+          prior="$(realpath "$bin/codex")"
+          if [ -n "$prior" ] && [ "$prior" != "$target" ]; then
+            ln -sfn "$prior" "$bin/codex-previous"
+            echo "lane-set: recorded previous -> $prior"
+          fi
+        fi
+        ln -sfn "$target" "$bin/$lane"
+        case "$lane" in
+          codex)
+            if [ "$manage_cx" = "1" ]; then ln -sfn "$target" "$bin/cx"; fi
+            ln -sfn "$bin/codex" "$localbin/codex"
+            if [ "$manage_cx" = "1" ]; then ln -sfn "$bin/cx" "$localbin/cx"; fi
+            ;;
+        esac
+        echo "lane-set: $bin/$lane -> $target"
+
+  latest:
+    desc: "Print the latest upstream stable Codex version without changing local state"
+    cmds:
+      - |
+        set -euo pipefail
+        if command -v gh >/dev/null 2>&1; then
+          tag="$(gh release list --repo "{{.CODEX_GITHUB_REPO}}" --exclude-pre-releases --exclude-drafts --limit 20 --json tagName --jq '.[0].tagName')"
+        elif command -v jq >/dev/null 2>&1; then
+          tag="$(curl -fsSL 'https://api.github.com/repos/{{.CODEX_GITHUB_REPO}}/releases?per_page=20' | jq -r '[.[] | select(.draft == false and .prerelease == false)][0].tag_name')"
+        else
+          echo "latest: requires gh or jq" >&2
+          exit 1
+        fi
+        case "$tag" in
+          rust-v*) printf '%s\n' "${tag#rust-v}" ;;
+          *) echo "latest: unexpected release tag '$tag'" >&2; exit 1 ;;
+        esac
+
+  promote-latest-stock:
+    desc: "Resolve, download, activate, and verify the latest stable upstream runtime bundle"
+    vars:
+      LATEST_VERSION:
+        sh: |
+          if command -v gh >/dev/null 2>&1; then
+            tag="$(gh release list --repo "{{.CODEX_GITHUB_REPO}}" --exclude-pre-releases --exclude-drafts --limit 20 --json tagName --jq '.[0].tagName')"
+          else
+            tag="$(curl -fsSL 'https://api.github.com/repos/{{.CODEX_GITHUB_REPO}}/releases?per_page=20' | jq -r '[.[] | select(.draft == false and .prerelease == false)][0].tag_name')"
+          fi
+          printf '%s' "${tag#rust-v}"
+    cmds:
+      - 'echo "promote-latest-stock: resolved rust-v{{.LATEST_VERSION}}"'
+      - task: stock-pull
+        vars:
+          VERSION: "{{.LATEST_VERSION}}"
+          PROMOTE: "1"
+
+  explain:
+    desc: "Explain the governed binary lanes and the deterministic update/rollback flow"
+    cmds:
+      - |
+        cat <<'EOF'
+        Codex runtime contract
+        ----------------------
+        Active CLI:       codex and cx
+        Staged upstream:  codex-stock
+        CLI rollback:     codex-previous
+        Active sidecar:   codex-code-mode-host
+        Sidecar rollback: codex-code-mode-host-previous (when a distinct prior host exists)
+
+        Safe update:
+          task status
+          task stock-pull VERSION=<version> PROMOTE=1
+          task verify
+
+        Latest stable:
+          task latest
+          task promote-latest-stock
+
+        Rollback:
+          task stock-rollback
+
+        Custom source bundle:
+          task deploy DEPLOY_NAME=codex-custom-v<version>
+
+        Protected platform wrappers are never promotion lanes:
+          cxh cxe cxs hxc hx-*
+        EOF
+
+  status:
+    desc: "Show active codex targets, versions, and lane summary"
+    cmds:
+      - |
+        set -e
+        bin="{{.NABI_BIN_DIR}}"
+        localbin="{{.LOCAL_BIN_DIR}}"
+        echo "NABI_BIN_DIR=$bin"
+        echo "LOCAL_BIN_DIR=$localbin"
+        for name in codex cx codex-stock codex-previous codex-stable codex-code-mode-host codex-code-mode-host-stock codex-code-mode-host-previous; do
+          if [ -e "$bin/$name" ] || [ -L "$bin/$name" ]; then
+            echo "nabi $name -> $(realpath "$bin/$name")"
+          else
+            echo "nabi $name -> (missing)"
+          fi
+        done
+        for name in codex cx; do
+          if [ -e "$localbin/$name" ]; then
+            echo "local $name shim -> $(realpath "$localbin/$name")"
+          else
+            echo "local $name shim -> (missing)"
+          fi
+        done
+        if command -v codex >/dev/null 2>&1; then
+          echo "codex version: $(codex --version)"
+        else
+          echo "codex version: (command not found)"
+        fi
+        if [ -x "$bin/codex-stock" ]; then
+          echo "codex-stock version: $($bin/codex-stock --version)"
+        fi
+        if [ -x "$bin/codex-stable" ]; then
+          echo "codex-stable version: $($bin/codex-stable --version)"
+        fi
+        if [ -x "$bin/codex-previous" ]; then
+          echo "codex-previous version: $($bin/codex-previous --version)"
+        fi
+        if [ -e "$bin/codex-code-mode-host" ]; then
+          echo "codex-code-mode-host -> $(realpath "$bin/codex-code-mode-host")"
+        fi
+
+  verify:
+    desc: "Fail unless the active runtime bundle, shims, rollback lane, and protected helper ownership are coherent"
+    cmds:
+      - |
+        set -euo pipefail
+        bin="{{.NABI_BIN_DIR}}"
+        localbin="{{.LOCAL_BIN_DIR}}"
+        manage_cx="{{.MANAGE_CX}}"
+        failures=0
+
+        fail() {
+          echo "verify: FAIL: $*" >&2
+          failures=$((failures + 1))
+        }
+        check_exec() {
+          name="$1"
+          [ -x "$bin/$name" ] || fail "$bin/$name is missing or not executable"
+        }
+
+        for name in codex cx codex-stock codex-previous codex-stable codex-code-mode-host; do
+          check_exec "$name"
+        done
+
+        codex_target="$(realpath "$bin/codex" 2>/dev/null || true)"
+        cx_target="$(realpath "$bin/cx" 2>/dev/null || true)"
+        host_target="$(realpath "$bin/codex-code-mode-host" 2>/dev/null || true)"
+        [ -n "$codex_target" ] || fail "codex does not resolve"
+        if [ "$manage_cx" = "1" ]; then
+          [ "$codex_target" = "$cx_target" ] || fail "managed codex and cx lanes resolve to different targets"
+        fi
+        [ -n "$host_target" ] || fail "codex-code-mode-host does not resolve"
+
+        for name in codex; do
+          expected="$bin/$name"
+          expected_target="$(realpath "$expected" 2>/dev/null || true)"
+          actual_target="$(realpath "$localbin/$name" 2>/dev/null || true)"
+          [ "$actual_target" = "$expected_target" ] || fail "$localbin/$name does not resolve through the governed $name lane"
+        done
+        if [ "$manage_cx" = "1" ]; then
+          expected_target="$(realpath "$bin/cx" 2>/dev/null || true)"
+          actual_target="$(realpath "$localbin/cx" 2>/dev/null || true)"
+          [ "$actual_target" = "$expected_target" ] || fail "$localbin/cx does not resolve through the governed cx lane"
+        fi
+        actual_host_shim="$(realpath "$localbin/codex-code-mode-host" 2>/dev/null || true)"
+        [ "$actual_host_shim" = "$host_target" ] || fail "local host shim is not governed by the Nabi host lane"
+
+        cli_version="$("$bin/codex" --version 2>/dev/null | awk '{print $2}')"
+        [ -n "$cli_version" ] || fail "active Codex did not report a version"
+
+        if [ "$(uname -s)" = "Darwin" ]; then
+          # The macOS node carries installed wrapper copies; promotion must preserve them.
+          for name in cx cxh cxe cxs; do
+            [ -x "$bin/$name" ] || fail "protected macOS wrapper $name is missing or not executable"
+          done
+        else
+          for name in cxh cxe cxs; do
+            path="$bin/$name"
+            resolved="$(realpath "$path" 2>/dev/null || true)"
+            case "$resolved" in
+              "$HOME/nabia/platform/integrations/codex/bin/"*) ;;
+              *) fail "$name escaped platform Codex helper ownership: $resolved" ;;
+            esac
+          done
+        fi
+        resolved="$(realpath "$bin/hxc" 2>/dev/null || true)"
+        case "$resolved" in
+          "$HOME/nabia/platform/integrations/helix/scripts/"*) ;;
+          *) fail "hxc escaped platform Helix helper ownership: $resolved" ;;
+        esac
+        for path in "$bin"/hx-*; do
+          [ -e "$path" ] || [ -L "$path" ] || continue
+          resolved="$(realpath "$path" 2>/dev/null || true)"
+          case "$resolved" in
+            "$HOME/nabia/platform/integrations/helix/scripts/"*) ;;
+            *) fail "$(basename "$path") escaped platform Helix helper ownership: $resolved" ;;
+          esac
+        done
+
+        if [ "$failures" -ne 0 ]; then
+          echo "verify: $failures invariant(s) failed" >&2
+          exit 1
+        fi
+        echo "verify: OK"
+        echo "verify: CLI $cli_version -> $codex_target"
+        echo "verify: host -> $host_target"
+        echo "verify: rollback -> $(realpath "$bin/codex-previous")"
+        echo "verify: protected platform helpers intact (manage_cx=$manage_cx)"
