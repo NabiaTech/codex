@@ -1,5 +1,6 @@
 use super::thread_input::can_accept_direct_input;
 use super::thread_input::ensure_direct_input_allowed;
+use super::thread_input::ensure_settings_update_allowed;
 use super::*;
 use chrono::Utc;
 use codex_app_server_protocol::ImageReference as V2ImageReference;
@@ -345,7 +346,7 @@ impl TurnRequestProcessor {
         params: TurnSettingsUpdateParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         let (_, thread) = self.load_thread(&params.thread_id).await?;
-        self.ensure_direct_input_allowed(request_id, thread.as_ref())
+        self.ensure_settings_update_allowed(request_id, thread.as_ref())
             .await?;
         let environments =
             resolve_turn_environment_requests(self.thread_manager.as_ref(), params.environments)?;
@@ -552,6 +553,18 @@ impl TurnRequestProcessor {
         thread: &CodexThread,
     ) -> Result<(), JSONRPCErrorError> {
         ensure_direct_input_allowed(thread)
+            .await
+            .inspect_err(|error| {
+                self.track_error_response(request_id, error, /*error_type*/ None);
+            })
+    }
+
+    async fn ensure_settings_update_allowed(
+        &self,
+        request_id: &ConnectionRequestId,
+        thread: &CodexThread,
+    ) -> Result<(), JSONRPCErrorError> {
+        ensure_settings_update_allowed(thread)
             .await
             .inspect_err(|error| {
                 self.track_error_response(request_id, error, /*error_type*/ None);
@@ -1172,7 +1185,7 @@ impl TurnRequestProcessor {
         params: ThreadSettingsUpdateParams,
     ) -> Result<ThreadSettingsUpdateResponse, JSONRPCErrorError> {
         let (_, thread) = self.load_thread(&params.thread_id).await?;
-        self.ensure_direct_input_allowed(request_id, thread.as_ref())
+        self.ensure_settings_update_allowed(request_id, thread.as_ref())
             .await?;
         let cwd = resolve_request_cwd(params.cwd)?;
         let environments =

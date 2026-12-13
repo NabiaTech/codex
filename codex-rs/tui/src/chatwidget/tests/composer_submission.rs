@@ -913,10 +913,27 @@ async fn parent_owned_thread_blocks_all_direct_input_entry_points() {
 }
 
 #[tokio::test]
-async fn parent_owned_thread_blocks_settings_shortcuts() {
+async fn parent_owned_thread_blocks_mode_cycling_but_keeps_effort_stepping() {
     let (mut chat, mut rx, _op_rx) =
-        make_chatwidget_manual(/*model_override*/ Some("gpt-5.4")).await;
+        make_chatwidget_manual(/*model_override*/ Some("gpt-5.5")).await;
     chat.thread_id = Some(ThreadId::new());
+    let mut preset = get_available_model(&chat, "gpt-5.5");
+    preset.default_reasoning_effort = ReasoningEffortConfig::Medium;
+    preset.supported_reasoning_efforts = vec![
+        ReasoningEffortPreset {
+            effort: ReasoningEffortConfig::Low,
+            description: "Low".into(),
+        },
+        ReasoningEffortPreset {
+            effort: ReasoningEffortConfig::Medium,
+            description: "Medium".into(),
+        },
+        ReasoningEffortPreset {
+            effort: ReasoningEffortConfig::High,
+            description: "High".into(),
+        },
+    ];
+    set_test_model_catalog(&mut chat, vec![preset]);
     chat.set_feature_enabled(Feature::CollaborationModes, /*enabled*/ true);
     chat.set_reasoning_effort(Some(ReasoningEffortConfig::Medium));
     chat.set_parent_owned_thread();
@@ -925,37 +942,43 @@ async fn parent_owned_thread_blocks_settings_shortcuts() {
     let collaboration_mode_before = chat.active_collaboration_mask.clone();
     let reasoning_effort_before = chat.current_reasoning_effort();
 
-    for key_event in [
-        KeyEvent::from(KeyCode::BackTab),
-        KeyEvent::new(KeyCode::Char('.'), KeyModifiers::ALT),
-        KeyEvent::new(KeyCode::Char(','), KeyModifiers::ALT),
-    ] {
-        chat.handle_key_event(key_event);
-    }
+    // Mode cycling stays blocked while the focused thread is parent-owned.
+    chat.handle_key_event(KeyEvent::from(KeyCode::BackTab));
 
     assert_eq!(chat.active_collaboration_mask, collaboration_mode_before);
     assert_eq!(chat.current_reasoning_effort(), reasoning_effort_before);
-    let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
-    assert!(events.iter().all(|event| !matches!(
-        event,
-        AppEvent::SubmitThreadOp { .. }
-            | AppEvent::UpdateModel(_)
-            | AppEvent::ApplyModelSelection { .. }
-            | AppEvent::UpdateReasoningEffort(_)
-            | AppEvent::UpdatePlanModeReasoningEffort(_)
-    )));
-
-    let rendered = events
+    let rendered = drain_insert_history(&mut rx)
         .into_iter()
-        .filter_map(|event| match event {
-            AppEvent::InsertHistoryCell(cell) => Some(cell.display_lines(/*width*/ 80)),
-            _ => None,
-        })
         .flatten()
         .map(|line| line.to_string())
         .collect::<Vec<_>>()
         .join("\n");
     assert_chatwidget_snapshot!("parent_owned_thread_rejects_settings_shortcuts", rendered);
+
+    // Effort shortcuts still reach the live turn's next sampling step.
+    for key_event in [
+        KeyEvent::new(KeyCode::Char('.'), KeyModifiers::ALT),
+        KeyEvent::new(KeyCode::Char(','), KeyModifiers::ALT),
+    ] {
+        chat.handle_key_event(key_event);
+    }
+    let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AppEvent::UpdateReasoningEffort(_)))
+            .count(),
+        2,
+        "{events:?}"
+    );
+    assert!(events.iter().all(|event| !matches!(
+        event,
+        AppEvent::SubmitThreadOp { .. }
+            | AppEvent::UpdateModel(_)
+            | AppEvent::ApplyModelSelection { .. }
+            | AppEvent::UpdatePlanModeReasoningEffort(_)
+    )));
+    assert_eq!(chat.current_reasoning_effort(), reasoning_effort_before);
 }
 
 #[tokio::test]

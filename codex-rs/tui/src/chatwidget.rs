@@ -752,6 +752,10 @@ pub(crate) struct ChatWidget {
     pub(crate) dot_retry_draft: Option<crate::dot::RetryDraft>,
     pub(crate) dot_reply: Option<crate::dot::transport::ReplyTo>,
     blocks_direct_input: bool,
+    /// Set with the parent-owned sub-agent view. Distinguishes parent-owned focus from the
+    /// read-only and provider-error sources that also block direct input, so session settings
+    /// stay available only while the focused thread is parent-owned.
+    pub(crate) parent_owned_focus: bool,
     read_only_thread: Option<ReadOnlyThread>,
     pub(crate) read_only_history: bool,
     thread_settings_confirmed: bool,

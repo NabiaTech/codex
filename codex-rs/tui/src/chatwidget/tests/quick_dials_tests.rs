@@ -34,6 +34,69 @@ async fn openai_api_key_can_recall_unadvertised_flex_without_suggesting_it() {
 }
 
 #[tokio::test]
+async fn preset_recall_reaches_a_focused_subagent_but_not_read_only_views() {
+    let (mut chat, mut events, _ops) =
+        make_chatwidget_manual(/*model_override*/ Some("gpt-5.5")).await;
+    chat.thread_id = Some(ThreadId::new());
+    chat.local_settings.tui.quick_dials.insert(
+        "1".into(),
+        QuickDial {
+            input: "/model gpt-5.5 --reasoning=high".into(),
+            label: None,
+        },
+    );
+    chat.set_parent_owned_thread();
+
+    chat.recall_quick_dial(/*slot*/ 1);
+
+    assert_matches!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .find(|event| matches!(event, AppEvent::SelectSessionModel { .. })),
+        Some(AppEvent::SelectSessionModel {
+            model,
+            effort: Some(ReasoningEffortConfig::High),
+            ..
+        }) if model == "gpt-5.5"
+    );
+    assert!(
+        chat.input_queue.queued_user_messages.is_empty(),
+        "settings commands drain while the sub-agent is focused"
+    );
+
+    // A read-only view still blocks preset recall entirely.
+    let (mut chat, mut events, _ops) =
+        make_chatwidget_manual(/*model_override*/ Some("gpt-5.5")).await;
+    chat.thread_id = Some(ThreadId::new());
+    chat.local_settings.tui.quick_dials.insert(
+        "1".into(),
+        QuickDial {
+            input: "/model gpt-5.5".into(),
+            label: None,
+        },
+    );
+    chat.show_read_only_thread(ReadOnlyThread::Archived);
+    drain_insert_history(&mut events);
+
+    chat.recall_quick_dial(/*slot*/ 1);
+
+    let messages = drain_insert_history(&mut events)
+        .into_iter()
+        .flatten()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        messages.contains("Presets are unavailable in this conversation."),
+        "{messages}"
+    );
+    assert!(chat.input_queue.queued_user_messages.is_empty());
+    assert!(
+        !std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, AppEvent::SelectSessionModel { .. }))
+    );
+}
+
+#[tokio::test]
 async fn current_settings_offer_model_permissions_and_status_layouts() {
     let (mut chat, mut events, _ops) =
         make_chatwidget_manual(/*model_override*/ Some("gpt-5.5")).await;

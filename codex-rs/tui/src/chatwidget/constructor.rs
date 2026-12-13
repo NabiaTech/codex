@@ -334,6 +334,7 @@ impl ChatWidget {
             dot_retry_draft: None,
             dot_reply: None,
             blocks_direct_input: false,
+            parent_owned_focus: false,
             read_only_thread: None,
             read_only_history: false,
             thread_settings_confirmed: false,

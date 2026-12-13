@@ -508,11 +508,12 @@ impl ChatComposer {
                     }
                     if self.blocks_direct_input && mode == SlashPopupInputMode::Normal {
                         let command_is_allowed = match &sel {
-                            CommandItem::Builtin(cmd) => {
-                                parse_slash_name(self.draft.textarea.text()).is_some_and(
-                                    |(_, args, _)| parent_owned_command_is_allowed(*cmd, args),
-                                )
-                            }
+                            CommandItem::Builtin(cmd) => parse_slash_name(
+                                self.draft.textarea.text(),
+                            )
+                            .is_some_and(|(_, args, _)| {
+                                parent_owned_command_is_allowed(*cmd, args, self.parent_owned_focus)
+                            }),
                             CommandItem::ServiceTier(_) => false,
                         };
                         if !command_is_allowed {
