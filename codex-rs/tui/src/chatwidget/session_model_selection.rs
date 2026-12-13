@@ -61,7 +61,10 @@ impl AstraModelPickerAction {
 
 impl ChatWidget {
     pub(super) fn provider_requires_session_selection(&self) -> bool {
-        !self.model_catalog.is_default_provider()
+        // A model picked while a parent-owned sub-agent is focused must never persist the
+        // global config default.
+        self.parent_owned_focus
+            || !self.model_catalog.is_default_provider()
             || (self.model_catalog.provider().is_none()
                 && self.thread_params_mode != crate::ThreadParamsMode::Cloud)
     }

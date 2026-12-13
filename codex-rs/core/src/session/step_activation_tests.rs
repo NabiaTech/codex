@@ -13,6 +13,7 @@ use crate::session::tests::HeldStepTask;
 use crate::session::tests::make_session_and_context;
 use crate::session::tests::update_selected_settings_for_test;
 use crate::session::tests::update_turn_settings_for_test;
+use crate::session::thread_settings;
 use crate::session::turn_context::TurnEnvironment;
 use crate::state::TaskKind;
 use codex_config::AutoReviewRequirementsToml;
@@ -54,6 +55,7 @@ use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EnvironmentConfigState;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
+use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::protocol::TurnEnvironmentSelections;
 use pretty_assertions::assert_eq;
@@ -612,6 +614,13 @@ struct ActivationFixture {
 }
 
 async fn activation_fixture(models: Vec<ModelInfo>) -> ActivationFixture {
+    activation_fixture_with_step_model_switching(models, /*step_model_switching*/ true).await
+}
+
+async fn activation_fixture_with_step_model_switching(
+    models: Vec<ModelInfo>,
+    step_model_switching: bool,
+) -> ActivationFixture {
     let (session, _) = make_session_and_context().await;
     let mut session = Arc::new(session);
     let mutable = Arc::get_mut(&mut session).expect("unshared test session");
@@ -619,7 +628,6 @@ async fn activation_fixture(models: Vec<ModelInfo>) -> ActivationFixture {
     mutable.services.models_manager = models;
     for feature in [
         Feature::SubagentThreadEnvironments,
-        Feature::StepModelSwitching,
         Feature::FastMode,
         Feature::TokenBudget,
     ] {
@@ -627,6 +635,12 @@ async fn activation_fixture(models: Vec<ModelInfo>) -> ActivationFixture {
             .features
             .enable(feature)
             .expect("enable test feature");
+    }
+    if step_model_switching {
+        mutable
+            .features
+            .enable(Feature::StepModelSwitching)
+            .expect("enable step model switching");
     }
     let configuration = &mut mutable.state.get_mut().session_configuration;
     let config = Arc::make_mut(&mut configuration.original_config_do_not_use);
@@ -1801,4 +1815,140 @@ async fn guardian_v2_allows_compatible_model_defaults(
             );
         }
     }
+}
+
+async fn update_thread_settings_for_test(session: &Session, update: ThreadSettingsOverrides) {
+    timeout(
+        Duration::from_secs(/*secs*/ 10),
+        thread_settings::update(session, update, /*reply_requested*/ false),
+    )
+    .await
+    .expect("thread settings update completes")
+    .expect("thread settings commit");
+}
+
+#[tokio::test]
+async fn thread_settings_publish_model_and_effort_to_the_running_step() {
+    let ActivationFixture {
+        session,
+        turn,
+        lookup,
+        ..
+    } = activation_fixture(activation_models()).await;
+    assert!(session.features.enabled(Feature::StepModelSwitching));
+    lookup.release();
+    let original = turn.next_step_settings.load_full();
+
+    update_thread_settings_for_test(
+        &session,
+        ThreadSettingsOverrides {
+            model: Some(MODEL_B.to_string()),
+            effort: Some(Some(ReasoningEffort::High)),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let next = turn.next_step_settings.load_full();
+    assert!(!Arc::ptr_eq(&original, &next));
+    assert_eq!(next.model_info.slug, MODEL_B);
+    assert_eq!(next.reasoning_effort(), Some(&ReasoningEffort::High));
+    let desired = desired_step_settings(&session).await;
+    assert_eq!(desired.collaboration_mode.settings.model, MODEL_B);
+    assert_eq!(
+        desired.collaboration_mode.settings.reasoning_effort,
+        Some(ReasoningEffort::High)
+    );
+    let captured = session
+        .capture_step_context(Arc::clone(&turn), &CancellationToken::new())
+        .await
+        .expect("capture the switched step");
+    let (model, effort, _, _) = step_values(&captured);
+    assert_eq!(model, MODEL_B);
+    assert_eq!(effort, Some(ReasoningEffort::High));
+    session.abort_all_tasks(TurnAbortReason::Replaced).await;
+}
+
+#[tokio::test]
+async fn thread_settings_skip_the_running_step_without_model_switching() {
+    let ActivationFixture {
+        session,
+        turn,
+        lookup,
+        ..
+    } = activation_fixture_with_step_model_switching(
+        activation_models(),
+        /*step_model_switching*/ false,
+    )
+    .await;
+    assert!(!session.features.enabled(Feature::StepModelSwitching));
+    lookup.release();
+    let original = turn.next_step_settings.load_full();
+
+    update_thread_settings_for_test(
+        &session,
+        ThreadSettingsOverrides {
+            model: Some(MODEL_B.to_string()),
+            effort: Some(Some(ReasoningEffort::High)),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let desired = desired_step_settings(&session).await;
+    assert_eq!(desired.collaboration_mode.settings.model, MODEL_B);
+    assert_eq!(
+        desired.collaboration_mode.settings.reasoning_effort,
+        Some(ReasoningEffort::High)
+    );
+    let next = turn.next_step_settings.load_full();
+    assert!(Arc::ptr_eq(&original, &next));
+    assert_eq!(next.model_info.slug, MODEL_A);
+    session.abort_all_tasks(TurnAbortReason::Replaced).await;
+}
+
+#[tokio::test]
+async fn thread_settings_without_a_running_task_keep_next_turn_semantics() {
+    let ActivationFixture {
+        session,
+        turn,
+        finish,
+        lookup,
+    } = activation_fixture(activation_models()).await;
+    assert!(session.features.enabled(Feature::StepModelSwitching));
+    lookup.release();
+    let original = turn.next_step_settings.load_full();
+
+    let done = {
+        let active = session.active_turn.lock().await;
+        let task = active
+            .as_ref()
+            .expect("active turn")
+            .task
+            .as_ref()
+            .expect("active task");
+        Arc::clone(&task.done)
+    };
+    let completed = done.notified();
+    finish.notify_one();
+    timeout(Duration::from_secs(/*secs*/ 10), completed)
+        .await
+        .expect("original task completed");
+    assert!(session.active_turn.lock().await.is_none());
+
+    update_thread_settings_for_test(
+        &session,
+        ThreadSettingsOverrides {
+            model: Some(MODEL_B.to_string()),
+            effort: Some(Some(ReasoningEffort::High)),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let desired = desired_step_settings(&session).await;
+    assert_eq!(desired.collaboration_mode.settings.model, MODEL_B);
+    let next = turn.next_step_settings.load_full();
+    assert!(Arc::ptr_eq(&original, &next));
+    assert_eq!(next.model_info.slug, MODEL_A);
 }

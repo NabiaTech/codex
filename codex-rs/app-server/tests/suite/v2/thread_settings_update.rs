@@ -2,8 +2,11 @@ use anyhow::Context;
 use anyhow::Result;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
+use app_test_support::create_fake_parented_rollout_with_source;
+use app_test_support::create_fake_rollout_with_source;
 use app_test_support::create_final_assistant_message_sse_response;
 use app_test_support::create_mock_responses_server_sequence_unchecked;
+use app_test_support::rollout_path;
 use app_test_support::write_models_cache;
 use codex_app_server_protocol::ApprovalsReviewer;
 use codex_app_server_protocol::AskForApproval;
@@ -33,11 +36,18 @@ use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
 use codex_app_server_protocol::UserInput as V2UserInput;
 use codex_core::test_support::all_model_presets;
+use codex_protocol::ThreadId;
 use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use codex_protocol::config_types::Settings;
 use codex_protocol::openai_models::ReasoningEffort;
+use codex_protocol::protocol::MultiAgentVersion;
+use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::SubAgentSource;
+use codex_rollout::RolloutItem;
+use codex_rollout::append_rollout_item_to_path;
+use codex_rollout::read_session_meta_line;
 use codex_utils_absolute_path::test_support::PathExt;
 use core_test_support::responses;
 use pretty_assertions::assert_eq;
@@ -981,6 +991,110 @@ fn create_config_toml(codex_home: &std::path::Path, server_uri: &str) -> std::io
         .with_root_config("compact_prompt = \"compact\"\nmodel_auto_compact_token_limit = 200000")
         .with_provider_config("supports_websockets = false")
         .write(codex_home)
+}
+
+#[tokio::test]
+async fn thread_settings_update_targets_v2_subagent_threads() -> Result<()> {
+    const TIMESTAMP: &str = "2026-08-20T12-00-00";
+    const META_TIMESTAMP: &str = "2026-08-20T12:00:00Z";
+    const ERROR_MESSAGE: &str =
+        "direct app-server input is not allowed for multi-agent v2 sub-agents";
+    let server = responses::start_mock_server().await;
+    let codex_home = TempDir::new()?;
+    create_config_toml(codex_home.path(), &server.uri())?;
+
+    let parent_id = create_fake_rollout_with_source(
+        codex_home.path(),
+        TIMESTAMP,
+        META_TIMESTAMP,
+        "parent task",
+        Some("mock_provider"),
+        /*git_info*/ None,
+        SessionSource::Cli,
+    )?;
+    let parent_path = rollout_path(codex_home.path(), TIMESTAMP, &parent_id);
+    let mut parent_meta = read_session_meta_line(&parent_path).await?;
+    parent_meta.meta.multi_agent_version = Some(MultiAgentVersion::V2);
+    append_rollout_item_to_path(
+        &parent_path,
+        &RolloutItem::SessionMeta(Box::new(parent_meta)),
+    )
+    .await?;
+    let parent_thread_id = codex_protocol::ThreadId::from_string(&parent_id)?;
+    let child_id = create_fake_parented_rollout_with_source(
+        codex_home.path(),
+        TIMESTAMP,
+        META_TIMESTAMP,
+        "child task",
+        Some("mock_provider"),
+        /*git_info*/ None,
+        SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+            parent_thread_id: parent_thread_id.clone(),
+            depth: 1,
+            agent_path: None,
+            agent_nickname: None,
+            agent_role: None,
+        }),
+        parent_thread_id.clone().into(),
+        parent_thread_id,
+    )?;
+    let child_path = rollout_path(codex_home.path(), TIMESTAMP, &child_id);
+    let mut child_meta = read_session_meta_line(&child_path).await?;
+    child_meta.meta.multi_agent_version = Some(MultiAgentVersion::V2);
+    append_rollout_item_to_path(&child_path, &RolloutItem::SessionMeta(Box::new(child_meta)))
+        .await?;
+
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized_with_timeout(DEFAULT_TIMEOUT)
+        .await?;
+
+    // A parent-owned v2 subagent loads through its loaded parent.
+    for thread_id in [&parent_id, &child_id] {
+        let resume_id = mcp
+            .send_thread_resume_request(ThreadResumeParams {
+                thread_id: (*thread_id).clone(),
+                ..Default::default()
+            })
+            .await?;
+        let _: ThreadResumeResponse =
+            timeout(DEFAULT_TIMEOUT, mcp.read_response(resume_id)).await??;
+    }
+
+    send_thread_settings_update(
+        &mut mcp,
+        ThreadSettingsUpdateParams {
+            thread_id: child_id.clone(),
+            model: Some("mock-model-4".to_string()),
+            effort: Some(ReasoningEffort::High),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let updated = read_thread_settings_updated(&mut mcp).await?;
+    assert_eq!(updated.thread_id, child_id);
+    assert_eq!(updated.thread_settings.model, "mock-model-4");
+    assert_eq!(updated.thread_settings.effort, Some(ReasoningEffort::High));
+
+    // Prompt input to the same subagent thread stays blocked.
+    let turn_request_id = mcp
+        .send_turn_start_request(TurnStartParams {
+            thread_id: child_id.clone(),
+            input: vec![V2UserInput::Text {
+                text: "hello".to_string(),
+                text_elements: Vec::new(),
+            }],
+            ..Default::default()
+        })
+        .await?;
+    let error: JSONRPCError = timeout(
+        DEFAULT_TIMEOUT,
+        mcp.read_stream_until_error_message(RequestId::Integer(turn_request_id)),
+    )
+    .await??;
+    assert_eq!(error.error.code, -32600);
+    assert_eq!(error.error.message, ERROR_MESSAGE);
+    Ok(())
 }
 
 #[tokio::test]

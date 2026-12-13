@@ -252,10 +252,20 @@ impl LiveTurn {
 
 impl Session {
     pub(crate) async fn live_turn_settings(&self, turn_id: &str) -> Option<LiveTurn> {
+        self.capture_live_turn(Some(turn_id)).await
+    }
+
+    /// Captures the running task and the settings its next model request will
+    /// use, reading both under the active-turn lock. With `turn_id` set, only
+    /// the task for that turn is captured; without it, any running task is.
+    /// Later publication must confirm the capture with `LiveTurn::matches`.
+    async fn capture_live_turn(&self, turn_id: Option<&str>) -> Option<LiveTurn> {
         let active = self.active_turn.lock().await;
         let task = active.as_ref()?.task.as_ref()?;
         let turn = &task.turn_context;
-        if turn.sub_id != turn_id || task.cancellation_token.is_cancelled() {
+        if task.cancellation_token.is_cancelled()
+            || turn_id.is_some_and(|turn_id| turn.sub_id != turn_id)
+        {
             return None;
         }
         // Read both values under the same lock used to apply a proposal.
@@ -453,6 +463,98 @@ impl Session {
             self.services.turn_environments.update_selections(proposed);
         }
         TurnSettingsUpdateOutcome::Applied
+    }
+
+    /// Publishes the model and effort of a committed thread-settings update to the
+    /// running turn's next sampling step, building the replacement the same way
+    /// `apply_turn_settings` does. Without `step_model_switching` this is a no-op,
+    /// so persisted thread settings keep their next-turn semantics.
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "the final managed-policy check and active settings publication must remain atomic"
+    )]
+    pub(super) async fn apply_thread_settings_model_effort(&self, update: StepSettingsUpdate) {
+        if !self.features.enabled(Feature::StepModelSwitching) {
+            return;
+        }
+        if update.model.is_none() && update.effort.is_none() {
+            return;
+        }
+        // Capture the running task and its settings via the shared live-turn
+        // snapshot, then release the lock. This entry point has no turn ID, so
+        // capture any running task; a task that starts during preparation is
+        // never a new target. `live_turn_settings` is the same capture scoped
+        // to one turn ID.
+        let Some(target) = self.capture_live_turn(None).await else {
+            return;
+        };
+        // Without a running task the persisted settings reach only the next turn.
+        let turn_context = &target.turn;
+        let current = &target.current;
+        let current_environments = self.services.turn_environments.selections();
+        let prepared = self
+            .prepare_step_settings_activation(turn_context, current, &update, &current_environments)
+            .await;
+
+        // Confirm the task we originally targeted is still running. A later task may
+        // reuse the same context and turn ID, so match the per-task completion signal.
+        let active = self.active_turn.lock().await;
+        let Some(task) = active.as_ref().and_then(|active| active.task.as_ref()) else {
+            return;
+        };
+        if !target.matches(task) {
+            return;
+        }
+        // Client submissions are serialized, but a confirmed tool call can
+        // publish while another update is resolving its model outside the lock.
+        if !Arc::ptr_eq(current, &task.turn_context.next_step_settings.load()) {
+            tracing::warn!(
+                "thread settings model switch skipped for the running turn: \
+                 turn settings changed concurrently"
+            );
+            return;
+        }
+        let candidate = match prepared {
+            Ok(settings) => settings,
+            Err(reason) => {
+                tracing::warn!(
+                    "thread settings model switch skipped for the running turn: {reason}"
+                );
+                return;
+            }
+        };
+        let state = self.state.lock().await;
+        let current_environments = self.services.turn_environments.selections();
+        let validation = (|| {
+            self.validate_active_step_settings(
+                turn_context,
+                &candidate,
+                &state.session_configuration,
+                &current_environments,
+            )
+            .map_err(|error| error.to_string())?;
+            check_legacy_turn_safety(
+                turn_context,
+                current,
+                &candidate,
+                &state.session_configuration.original_config_do_not_use,
+            )
+        })();
+        if let Err(reason) = validation {
+            tracing::warn!("thread settings model switch rejected for the running turn: {reason}");
+            return;
+        }
+        if candidate.model_info.slug != task.turn_context.next_step_settings.load().model_info.slug
+            && let Some(source) = self
+                .services
+                .thread_extension_data
+                .get::<super::turn_context::PredictionSource>()
+        {
+            source.invalidate_for_model_switch(&task.turn_context.sub_id);
+        }
+        task.turn_context
+            .next_step_settings
+            .store(Arc::new(candidate));
     }
 
     async fn prepare_step_settings_activation(

@@ -35,3 +35,26 @@ pub(super) async fn ensure_direct_input_allowed(
 
     Ok(())
 }
+
+/// Settings updates are the one direct-input channel allowed on multi-agent v2
+/// subagent threads, so a parent-owned subagent's model and effort can change
+/// while its turn is running. Every other channel keeps
+/// [`ensure_direct_input_allowed`]'s rejection.
+pub(super) async fn ensure_settings_update_allowed(
+    thread: &CodexThread,
+) -> Result<(), JSONRPCErrorError> {
+    let config_snapshot = thread.configured_snapshot().await;
+    let session_source = &config_snapshot.session_source;
+    if !can_accept_direct_input(thread.multi_agent_version(), session_source)
+        && !matches!(
+            session_source,
+            SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })
+        )
+    {
+        return Err(invalid_request(
+            DIRECT_INPUT_TO_MULTI_AGENT_V2_SUBAGENT_ERROR,
+        ));
+    }
+
+    Ok(())
+}

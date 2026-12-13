@@ -73,7 +73,9 @@ impl ChatWidget {
             return false;
         }
 
-        if self.blocks_direct_input {
+        // Read-only and provider-error views stay blocked; parent-owned focus may still step
+        // the effort used by the live turn's next sampling step.
+        if self.blocks_direct_input && !self.parent_owned_focus {
             self.add_error_message(PARENT_OWNED_INPUT_MESSAGE.to_string());
             return true;
         }

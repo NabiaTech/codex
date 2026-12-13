@@ -256,8 +256,9 @@ impl ChatComposer {
             };
             let mut completed = text.to_owned();
             completed.replace_range(range.clone(), &value);
-            parse_slash_name(&completed)
-                .is_some_and(|(_, args, _)| parent_owned_command_is_allowed(command, args))
+            parse_slash_name(&completed).is_some_and(|(_, args, _)| {
+                parent_owned_command_is_allowed(command, args, self.parent_owned_focus)
+            })
         });
         if choices.is_empty() {
             return None;

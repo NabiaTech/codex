@@ -255,6 +255,144 @@ async fn session_model_selection_hides_conflicting_shortcut() {
 }
 
 #[tokio::test]
+async fn parent_owned_subagent_focus_accepts_session_only_model_settings() {
+    let (mut chat, mut events, _ops) =
+        make_chatwidget_manual(/*model_override*/ Some("gpt-5.5")).await;
+    chat.thread_id = Some(ThreadId::new());
+    let mut preset = get_available_model(&chat, "gpt-5.5");
+    preset.default_reasoning_effort = ReasoningEffortConfig::Medium;
+    preset.supported_reasoning_efforts = vec![
+        ReasoningEffortPreset {
+            effort: ReasoningEffortConfig::Low,
+            description: "Low".into(),
+        },
+        ReasoningEffortPreset {
+            effort: ReasoningEffortConfig::Medium,
+            description: "Medium".into(),
+        },
+        ReasoningEffortPreset {
+            effort: ReasoningEffortConfig::High,
+            description: "High".into(),
+        },
+    ];
+    set_test_model_catalog(&mut chat, vec![preset.clone()]);
+    chat.set_reasoning_effort(Some(ReasoningEffortConfig::Medium));
+    chat.set_parent_owned_thread();
+    while events.try_recv().is_ok() {}
+
+    // Bare /model passes the parent-owned guard and opens the picker.
+    chat.bottom_pane
+        .set_composer_text("/model".to_string(), Vec::new(), Vec::new());
+    chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        !chat.bottom_pane.no_modal_or_popup_active(),
+        "focused sub-agent should open the model picker"
+    );
+    assert!(chat.model_popup_request_id.is_some());
+    chat.handle_key_event(KeyEvent::from(KeyCode::Esc));
+    while events.try_recv().is_ok() {}
+
+    // The inline-arg form dispatches and stays session-only.
+    chat.bottom_pane.set_composer_text(
+        "/model gpt-5.5 --reasoning=high".to_string(),
+        Vec::new(),
+        Vec::new(),
+    );
+    chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let dispatched = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+    assert!(
+        dispatched.iter().any(|event| matches!(
+            event,
+            AppEvent::SelectSessionModel { model, effort: Some(ReasoningEffortConfig::High), .. }
+                if model == "gpt-5.5"
+        )),
+        "{dispatched:?}"
+    );
+    assert!(
+        !dispatched.iter().any(|event| matches!(
+            event,
+            AppEvent::ApplyModelSelection { .. } | AppEvent::UpdateModel(_)
+        )),
+        "{dispatched:?}"
+    );
+
+    // Accepting a picker choice on a focused sub-agent never persists global defaults.
+    chat.open_model_popup_with_presets(vec![preset.clone()]);
+    let popup = render_bottom_popup(&chat, /*width*/ 80);
+    assert!(
+        popup.contains("Changes apply only to this session."),
+        "{popup}"
+    );
+    chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+    // The model picker steps through effort selection before committing the choice.
+    let routed = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+    let effort_model = routed.iter().find_map(|event| match event {
+        AppEvent::OpenReasoningPopup { model } => Some(model.clone()),
+        _ => None,
+    });
+    let Some(effort_model) = effort_model else {
+        panic!("model picker should route through effort selection, {routed:?}");
+    };
+    chat.open_reasoning_popup(effort_model);
+    chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+    let picked = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+    assert!(
+        picked.iter().any(
+            |event| matches!(event, AppEvent::SelectSessionModel { model, .. }
+                if model == "gpt-5.5")
+        ),
+        "{picked:?}"
+    );
+    assert!(
+        !picked.iter().any(|event| matches!(
+            event,
+            AppEvent::ApplyModelSelection { .. } | AppEvent::UpdateModel(_)
+        )),
+        "{picked:?}"
+    );
+
+    // Alt+. steps reasoning effort for the live turn while focused.
+    chat.handle_key_event(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::ALT));
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, AppEvent::UpdateReasoningEffort(_))),
+        "effort shortcut should work on a focused sub-agent"
+    );
+
+    // /presets opens the preset menu while focused.
+    chat.bottom_pane
+        .set_composer_text("/presets".to_string(), Vec::new(), Vec::new());
+    chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        chat.quick_dial_menu,
+        "focused sub-agent should open the preset menu"
+    );
+    chat.cancel_quick_dial_menu();
+
+    // A read-only view still blocks settings commands and effort shortcuts.
+    let (mut chat, mut events, _ops) =
+        make_chatwidget_manual(/*model_override*/ Some("gpt-5.5")).await;
+    chat.thread_id = Some(ThreadId::new());
+    set_test_model_catalog(&mut chat, vec![preset]);
+    chat.show_read_only_thread(ReadOnlyThread::Archived);
+    drain_insert_history(&mut events);
+
+    chat.bottom_pane
+        .set_composer_text("/model gpt-5.5".to_string(), Vec::new(), Vec::new());
+    chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(chat.model_popup_request_id.is_none());
+
+    chat.handle_key_event(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::ALT));
+    let read_only_events = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+    assert!(
+        !read_only_events
+            .iter()
+            .any(|event| matches!(event, AppEvent::UpdateReasoningEffort(_))),
+        "{read_only_events:?}"
+    );
+}
+
+#[tokio::test]
 async fn provider_switch_blocks_cached_choices_in_old_and_new_chats() {
     let (mut chat, mut events, _ops) = make_chatwidget_manual(Some("gpt-5.5")).await;
     let original = ThreadId::new();

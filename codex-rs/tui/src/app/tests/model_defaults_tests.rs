@@ -8,8 +8,24 @@ use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use crossterm::event::KeyCode;
 use pretty_assertions::assert_eq;
 
-#[tokio::test]
-async fn session_model_selection_preserves_defaults_and_updates_active_thread() -> Result<()> {
+#[test]
+fn session_model_selection_preserves_defaults_and_updates_active_thread() -> Result<()> {
+    // The TUI and embedded app-server load full configurations on the same test thread.
+    const TEST_STACK_SIZE_BYTES: usize = 16 * 1024 * 1024;
+    std::thread::Builder::new()
+        .name("model-defaults-selection".to_owned())
+        .stack_size(TEST_STACK_SIZE_BYTES)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(session_model_selection_preserves_defaults_scenario())
+        })?
+        .join()
+        .expect("model defaults test thread panicked")
+}
+
+async fn session_model_selection_preserves_defaults_scenario() -> Result<()> {
     for mode in [ModeKind::Default, ModeKind::Plan] {
         let (mut app, mut events, _ops) = make_test_app_with_channels().await;
         app.config.model = Some("gpt-5.5".into());

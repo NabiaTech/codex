@@ -90,7 +90,17 @@ pub(super) async fn update(
     updates.persist_effort = updates.step_settings.effort.is_some()
         || updates.step_settings.collaboration_mode.is_some();
     updates.host_acceptance_in_reply = reply_requested;
+    // A running turn may adopt the model and effort portion; every other override
+    // stays next-turn even when step_model_switching is enabled.
+    let live_step_settings = StepSettingsUpdate {
+        model: updates.step_settings.model.clone(),
+        effort: updates.step_settings.effort.clone(),
+        ..Default::default()
+    };
     let commit = session.update_settings(updates).await?;
+    session
+        .apply_thread_settings_model_effort(live_step_settings)
+        .await;
     let active_turn = session.active_turn.lock().await;
     // A registered running task retains its lineage so it can be recovered after a daemon
     // restart. Reservations and finishing turns have no interrupted work to continue.

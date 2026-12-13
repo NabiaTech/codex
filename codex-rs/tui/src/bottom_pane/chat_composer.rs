@@ -554,11 +554,21 @@ pub enum InputResult {
     None,
 }
 
-fn parent_owned_command_is_allowed(command: SlashCommand, args: &str) -> bool {
+fn parent_owned_command_is_allowed(
+    command: SlashCommand,
+    args: &str,
+    parent_owned_focus: bool,
+) -> bool {
     if matches!(
         command,
         SlashCommand::Export | SlashCommand::Title | SlashCommand::Statusline | SlashCommand::Rc
     ) {
+        return true;
+    }
+
+    // Session settings stay available while a parent-owned sub-agent is focused, in both bare
+    // and inline-arg forms, so a live turn can change model and effort mid-run.
+    if parent_owned_focus && matches!(command, SlashCommand::Model | SlashCommand::Presets) {
         return true;
     }
 
@@ -701,6 +711,9 @@ pub(crate) struct ChatComposer {
     attachments: AttachmentState,
     placeholder_text: String,
     blocks_direct_input: bool,
+    /// Set with the parent-owned sub-agent view; distinguishes it from other
+    /// `blocks_direct_input` sources when allowing session settings commands.
+    parent_owned_focus: bool,
     is_task_running: bool,
     pub(super) persistent_turn: bool,
     queue_submissions: bool,
@@ -870,6 +883,7 @@ impl ChatComposer {
             attachments: AttachmentState::default(),
             placeholder_text,
             blocks_direct_input: false,
+            parent_owned_focus: false,
             is_task_running: false,
             persistent_turn: false,
             queue_submissions: false,
@@ -1767,6 +1781,7 @@ impl ChatComposer {
 
     pub(crate) fn set_parent_owned_thread(&mut self) {
         self.blocks_direct_input = true;
+        self.parent_owned_focus = true;
         self.sync_slash_argument_popup(/*allow*/ true);
         self.placeholder_text = "Viewing sub-agent — direct input is disabled".to_string();
     }
@@ -3466,7 +3481,7 @@ impl ChatComposer {
                 self.slash_input().command(name),
                 Some(SlashCommandItem::Builtin(command))
                     if (name == command.command() || command == SlashCommand::Rc && name == "remote")
-                        && parent_owned_command_is_allowed(command, args)
+                        && parent_owned_command_is_allowed(command, args, self.parent_owned_focus)
             )
         });
         if self.slash_commands_enabled() && text.starts_with('/') && allowed_slash_command {

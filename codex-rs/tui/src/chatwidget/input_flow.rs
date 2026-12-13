@@ -15,6 +15,7 @@ impl ChatWidget {
     pub(crate) fn set_parent_owned_thread(&mut self) {
         self.cancel_image_submission();
         self.blocks_direct_input = true;
+        self.parent_owned_focus = true;
         self.bottom_pane.set_parent_owned_thread();
     }
 
@@ -395,7 +396,7 @@ impl ChatWidget {
         {
             return false;
         }
-        if self.blocks_direct_input {
+        if self.blocks_direct_input && !self.next_queued_input_is_settings_command() {
             return false;
         }
         if self.is_user_turn_pending_or_running() {
@@ -518,6 +519,27 @@ impl ChatWidget {
         // Update the list to reflect the remaining queued messages (if any).
         self.refresh_pending_input_preview();
         submitted_follow_up
+    }
+
+    /// Whether the next queued message is a settings command that still drains while a
+    /// parent-owned sub-agent is focused. Preset recall queues `/model` and `/presets` for
+    /// dispatch; any other queued input stays blocked behind the parent-owned guard.
+    fn next_queued_input_is_settings_command(&self) -> bool {
+        self.parent_owned_focus
+            && self.input_queue.rejected_steers_queue.is_empty()
+            && self
+                .input_queue
+                .queued_user_messages
+                .front()
+                .is_some_and(|queued| {
+                    queued.action == QueuedInputAction::ParseSlash
+                        && parse_slash_name(&queued.user_message.text).is_some_and(
+                            |(name, _, _)| {
+                                name == SlashCommand::Model.command()
+                                    || name == SlashCommand::Presets.command()
+                            },
+                        )
+                })
     }
 
     pub(crate) fn is_user_turn_pending_or_running(&self) -> bool {

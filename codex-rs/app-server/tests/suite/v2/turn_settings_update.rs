@@ -2,7 +2,10 @@ use anyhow::Context;
 use anyhow::Result;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
+use app_test_support::create_fake_parented_rollout_with_source;
+use app_test_support::create_fake_rollout_with_source;
 use app_test_support::create_request_user_input_sse_response;
+use app_test_support::rollout_path;
 use codex_app_server_protocol::ApprovalsReviewer;
 use codex_app_server_protocol::AskForApproval;
 use codex_app_server_protocol::ClientRequest;
@@ -11,6 +14,8 @@ use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::ServerRequest;
 use codex_app_server_protocol::ThreadReadParams;
 use codex_app_server_protocol::ThreadReadResponse;
+use codex_app_server_protocol::ThreadResumeParams;
+use codex_app_server_protocol::ThreadResumeResponse;
 use codex_app_server_protocol::ThreadSettingsUpdateParams;
 use codex_app_server_protocol::ThreadSettingsUpdateResponse;
 use codex_app_server_protocol::ThreadSettingsUpdatedNotification;
@@ -27,9 +32,16 @@ use codex_app_server_protocol::UserInput;
 use codex_exec_server::CreateDirectoryOptions;
 use codex_features::Feature;
 use codex_models_manager::bundled_models_response;
+use codex_protocol::ThreadId;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::openai_models::ModelsResponse;
 use codex_protocol::openai_models::ReasoningEffort;
+use codex_protocol::protocol::MultiAgentVersion;
+use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::SubAgentSource;
+use codex_rollout::RolloutItem;
+use codex_rollout::append_rollout_item_to_path;
+use codex_rollout::read_session_meta_line;
 use core_test_support::responses;
 use core_test_support::skip_if_wine_exec;
 use pretty_assertions::assert_eq;
@@ -164,7 +176,7 @@ async fn environment_settings_updates_use_the_requested_scope(
     Ok(())
 }
 
-#[test_case(UpdateScenario::Future; "future-only A A B")]
+#[test_case(UpdateScenario::Future; "thread update applies model and effort to the running turn's next step")]
 #[test_case(UpdateScenario::Current; "turn-only A B A")]
 #[test_case(UpdateScenario::Rejected; "rejected turn update changes neither owner")]
 #[tokio::test]
@@ -382,7 +394,14 @@ async fn settings_updates_report_results_and_preserve_the_target_on_saved_thread
         "service_tier": "priority",
     });
     let expected = match scenario {
-        UpdateScenario::Future => vec![initial.clone(), initial, changed],
+        UpdateScenario::Future => {
+            // Model and effort reach the running turn's next sampling step when
+            // step_model_switching is enabled; summary and tier stay turn-local.
+            let mut continued = changed.clone();
+            continued["reasoning"]["summary"] = json!("concise");
+            continued["service_tier"] = Value::Null;
+            vec![initial.clone(), continued, changed]
+        }
         UpdateScenario::Current => {
             let mut continued = changed;
             continued["service_tier"] = Value::Null;
@@ -659,6 +678,122 @@ async fn live_reviewer_updates_route_approvals_without_changing_future_turns(
         .filter(|request| request.body_json()["client_metadata"]["x-openai-subagent"] == "guardian")
         .count();
     assert_eq!(guardian_requests, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn turn_settings_update_targets_v2_subagent_threads() -> Result<()> {
+    const TIMESTAMP: &str = "2026-08-20T12-00-00";
+    const META_TIMESTAMP: &str = "2026-08-20T12:00:00Z";
+    const ERROR_MESSAGE: &str =
+        "direct app-server input is not allowed for multi-agent v2 sub-agents";
+    let server = responses::start_mock_server().await;
+    let codex_home = TempDir::new()?;
+    mock_config(codex_home.path(), &server.uri())?
+        .enable_feature(Feature::StepModelSwitching)
+        .write(codex_home.path())?;
+
+    let parent_id = create_fake_rollout_with_source(
+        codex_home.path(),
+        TIMESTAMP,
+        META_TIMESTAMP,
+        "parent task",
+        Some("mock_provider"),
+        /*git_info*/ None,
+        SessionSource::Cli,
+    )?;
+    let parent_path = rollout_path(codex_home.path(), TIMESTAMP, &parent_id);
+    let mut parent_meta = read_session_meta_line(&parent_path).await?;
+    parent_meta.meta.multi_agent_version = Some(MultiAgentVersion::V2);
+    append_rollout_item_to_path(
+        &parent_path,
+        &RolloutItem::SessionMeta(Box::new(parent_meta)),
+    )
+    .await?;
+    let parent_thread_id = codex_protocol::ThreadId::from_string(&parent_id)?;
+    let child_id = create_fake_parented_rollout_with_source(
+        codex_home.path(),
+        TIMESTAMP,
+        META_TIMESTAMP,
+        "child task",
+        Some("mock_provider"),
+        /*git_info*/ None,
+        SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+            parent_thread_id: parent_thread_id.clone(),
+            depth: 1,
+            agent_path: None,
+            agent_nickname: None,
+            agent_role: None,
+        }),
+        parent_thread_id.clone().into(),
+        parent_thread_id,
+    )?;
+    let child_path = rollout_path(codex_home.path(), TIMESTAMP, &child_id);
+    let mut child_meta = read_session_meta_line(&child_path).await?;
+    child_meta.meta.multi_agent_version = Some(MultiAgentVersion::V2);
+    append_rollout_item_to_path(&child_path, &RolloutItem::SessionMeta(Box::new(child_meta)))
+        .await?;
+
+    let mut app = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized_with_timeout(DEFAULT_TIMEOUT)
+        .await?;
+
+    // A parent-owned v2 subagent loads through its loaded parent.
+    for thread_id in [&parent_id, &child_id] {
+        let resume_id = app
+            .send_thread_resume_request(ThreadResumeParams {
+                thread_id: (*thread_id).clone(),
+                ..Default::default()
+            })
+            .await?;
+        let _: ThreadResumeResponse =
+            timeout(DEFAULT_TIMEOUT, app.read_response(resume_id)).await??;
+    }
+
+    // The settings guard admits the update; with no live turn it reports its target unavailable.
+    let outcome: TurnSettingsUpdateResponse = app
+        .request(|request_id| ClientRequest::TurnSettingsUpdate {
+            request_id,
+            params: TurnSettingsUpdateParams {
+                thread_id: child_id.clone(),
+                turn_id: "no-active-turn".to_string(),
+                model: Some(MODEL_B.to_string()),
+                ..Default::default()
+            },
+        })
+        .await?;
+    assert_eq!(
+        outcome,
+        TurnSettingsUpdateResponse {
+            status: TurnSettingsUpdateStatus::TargetUnavailable,
+        }
+    );
+
+    // Prompt input to the same subagent thread stays blocked.
+    let turn_request_id = app
+        .send_turn_start_request(TurnStartParams {
+            thread_id: child_id.clone(),
+            input: vec![UserInput::Text {
+                text: "hello".to_string(),
+                text_elements: Vec::new(),
+            }],
+            ..Default::default()
+        })
+        .await?;
+    let error = timeout(
+        DEFAULT_TIMEOUT,
+        app.read_stream_until_error_message(RequestId::Integer(turn_request_id)),
+    )
+    .await??;
+    assert_eq!(
+        error.error,
+        JSONRPCErrorError {
+            code: -32600,
+            message: ERROR_MESSAGE.to_string(),
+            data: None,
+        }
+    );
     Ok(())
 }
 

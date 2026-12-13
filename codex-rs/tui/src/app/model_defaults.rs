@@ -35,6 +35,13 @@ impl App {
         model: String,
         effort: Option<ReasoningEffort>,
     ) {
+        if self.chat_widget.parent_owned_focus {
+            // A model picked while a parent-owned sub-agent is focused applies only to that
+            // thread's live turn; never persist it as the global config default.
+            self.select_session_model(app_server, model, effort, /*service_tier*/ None)
+                .await;
+            return;
+        }
         if self
             .active_thread_model_setting_update_params(model.clone())
             .is_some_and(|params| params.permissions.is_some())

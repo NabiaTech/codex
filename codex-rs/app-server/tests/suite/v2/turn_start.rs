@@ -62,6 +62,7 @@ use codex_app_server_protocol::ThreadMetadataUpdateResponse;
 use codex_app_server_protocol::ThreadReadParams;
 use codex_app_server_protocol::ThreadReadResponse;
 use codex_app_server_protocol::ThreadSettingsUpdateParams;
+use codex_app_server_protocol::ThreadSettingsUpdateResponse;
 use codex_app_server_protocol::ThreadSettingsUpdatedNotification;
 use codex_app_server_protocol::ThreadShellCommandParams;
 use codex_app_server_protocol::ThreadSource;
@@ -5202,20 +5203,22 @@ async fn direct_input_to_multi_agent_v2_subagent_is_rejected(
     assert_eq!(direct_guardian_error.error.code, INVALID_REQUEST_ERROR_CODE);
     assert_eq!(direct_guardian_error.error.message, ERROR_MESSAGE);
 
-    let direct_settings_req = mcp
+    // Settings updates are the one direct-input channel v2 subagents accept.
+    let settings_req = mcp
         .send_thread_settings_update_request(ThreadSettingsUpdateParams {
             thread_id: child_thread_id.clone(),
             permissions: Some(BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS.to_string()),
             ..Default::default()
         })
         .await?;
-    let direct_settings_error: JSONRPCError = timeout(
+    let _: ThreadSettingsUpdateResponse =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(settings_req)).await??;
+    let settings_updated: ThreadSettingsUpdatedNotification = timeout(
         DEFAULT_READ_TIMEOUT,
-        mcp.read_stream_until_error_message(RequestId::Integer(direct_settings_req)),
+        mcp.read_notification("thread/settings/updated"),
     )
     .await??;
-    assert_eq!(direct_settings_error.error.code, INVALID_REQUEST_ERROR_CODE);
-    assert_eq!(direct_settings_error.error.message, ERROR_MESSAGE);
+    assert_eq!(settings_updated.thread_id, child_thread_id);
 
     let direct_shell_req = mcp
         .send_thread_shell_command_request(ThreadShellCommandParams {
@@ -5238,10 +5241,6 @@ async fn direct_input_to_multi_agent_v2_subagent_is_rejected(
             json!({"server": "unknown-server", "tool": "unknown-tool"}),
         ),
         ("thread/compact/start", json!({})),
-        (
-            "turn/settings/update",
-            json!({"turnId": "any-child-turn", "model": "gpt-5.4"}),
-        ),
         ("thread/revert", json!({"beforeTurnId": "any-child-turn"})),
         (
             "review/start",
