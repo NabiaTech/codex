@@ -38,8 +38,14 @@ impl App {
         if self.chat_widget.parent_owned_focus {
             // A model picked while a parent-owned sub-agent is focused applies only to that
             // thread's live turn; never persist it as the global config default.
-            self.select_session_model(app_server, model, effort, /*service_tier*/ None, ModelSelectionScope::Session)
-                .await;
+            self.select_session_model(
+                app_server,
+                model,
+                effort,
+                /*service_tier*/ None,
+                ModelSelectionScope::Session,
+            )
+            .await;
             return;
         }
         if self
